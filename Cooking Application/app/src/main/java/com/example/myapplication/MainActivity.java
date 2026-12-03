@@ -1,15 +1,22 @@
-
 package com.example.gptvoicevoxapplication;
 
-import android.os.Bundle;
+import android.Manifest;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
 import android.widget.Button;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
 
 import java.util.ArrayList;
 import java.util.Locale;
@@ -28,11 +35,16 @@ public class MainActivity extends AppCompatActivity {
     private Button readButton;
 
     private TextToSpeech tts;
+    private SpeechRecognizer speechRecognizer;
 
     private int currentStep = 0;
-    private int seconds = 0;
 
-    private String[][] steps = {
+    private boolean isListening = false;
+    private boolean isRecognizing = false;
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+
+    private final String[][] steps = {
             {
                     "材料を切ります",
                     "鶏肉はひと口大に、玉ねぎとパプリカは食べやすい大きさに切ります。"
@@ -49,6 +61,12 @@ public class MainActivity extends AppCompatActivity {
                     "トマトで煮込みます",
                     "トマトを加えて弱火で10分ほど煮込んだら完成です。"
             }
+    };
+
+    private final Runnable restartListening = () -> {
+        if (isListening && !isRecognizing) {
+            startListening();
+        }
     };
 
     @Override
@@ -77,44 +95,145 @@ public class MainActivity extends AppCompatActivity {
 
         showStep();
 
-        nextButton.setOnClickListener(v -> {
-            if (currentStep < steps.length - 1) {
-                currentStep++;
-                showStep();
-            } else {
-                Toast.makeText(this, "料理が完成しました！",
-                        Toast.LENGTH_SHORT).show();
-            }
-        });
-
-        backButton.setOnClickListener(v -> {
-            if (currentStep > 0) {
-                currentStep--;
-                showStep();
-            }
-        });
-
+        nextButton.setOnClickListener(v -> nextStep());
+        backButton.setOnClickListener(v -> backStep());
         readButton.setOnClickListener(v -> readStep());
 
-        voiceButton.setOnClickListener(v -> startVoiceRecognition());
+        voiceButton.setOnClickListener(v -> {
+            if (isListening) {
+                stopVoiceRecognition();
+            } else {
+                checkPermissionAndStart();
+            }
+        });
     }
 
-    private void showStep() {
-        stepNumber.setText("STEP " + (currentStep + 1)
-                + " / " + steps.length);
+    // 音声認識の初期設定
+    private void initializeSpeechRecognizer() {
 
-        stepTitle.setText(steps[currentStep][0]);
-        stepDetail.setText(steps[currentStep][1]);
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            Toast.makeText(this,
+                    "音声認識を利用できません",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        if (android.os.Build.VERSION.SDK_INT >= 31
+                && SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) {
+            speechRecognizer =
+                    SpeechRecognizer.createOnDeviceSpeechRecognizer(this);
+        } else {
+            speechRecognizer =
+                    SpeechRecognizer.createSpeechRecognizer(this);
+        }
+
+        speechRecognizer.setRecognitionListener(new RecognitionListener() {
+
+            @Override
+            public void onReadyForSpeech(Bundle params) {
+                isRecognizing = true;
+                voiceButton.setText("音声待機中（停止）");
+            }
+
+            @Override
+            public void onBeginningOfSpeech() {
+            }
+
+            @Override
+            public void onRmsChanged(float rmsdB) {
+            }
+
+            @Override
+            public void onBufferReceived(byte[] buffer) {
+            }
+
+            @Override
+            public void onEndOfSpeech() {
+                isRecognizing = false;
+            }
+
+            @Override
+            public void onError(int error) {
+                isRecognizing = false;
+
+                if (!isListening) return;
+
+                if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS
+                        || error == SpeechRecognizer.ERROR_CLIENT) {
+                    stopVoiceRecognition();
+                    return;
+                }
+
+                // 無音や聞き取り失敗の場合は再度待機
+                handler.removeCallbacks(restartListening);
+                handler.postDelayed(restartListening, 1000);
+            }
+
+            @Override
+            public void onResults(Bundle results) {
+
+                isRecognizing = false;
+
+                ArrayList<String> matches =
+                        results.getStringArrayList(
+                                SpeechRecognizer.RESULTS_RECOGNITION);
+
+                if (matches != null && !matches.isEmpty()) {
+                    String command = matches.get(0);
+                    processVoiceCommand(command);
+                }
+
+                handler.removeCallbacks(restartListening);
+                handler.postDelayed(restartListening, 700);
+            }
+
+            @Override
+            public void onPartialResults(Bundle partialResults) {
+            }
+
+            @Override
+            public void onEvent(int eventType, Bundle params) {
+            }
+        });
     }
 
-    private void readStep() {
-        String text = steps[currentStep][0] + "。" +
-                steps[currentStep][1];
+    // マイクの権限確認
+    private void checkPermissionAndStart() {
 
-        tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "cooking");
+        if (ContextCompat.checkSelfPermission(
+                this, Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+
+            ActivityCompat.requestPermissions(
+                    this,
+                    new String[]{Manifest.permission.RECORD_AUDIO},
+                    100
+            );
+        } else {
+            startVoiceRecognition();
+        }
     }
 
+    // 音声認識を開始
     private void startVoiceRecognition() {
+
+        if (speechRecognizer == null) {
+            initializeSpeechRecognizer();
+        }
+
+        if (speechRecognizer == null) return;
+
+        isListening = true;
+        voiceButton.setText("音声待機中（停止）");
+
+        startListening();
+    }
+
+    private void startListening() {
+
+        if (!isListening || speechRecognizer == null
+                || isRecognizing) return;
+
         Intent intent = new Intent(
                 RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
 
@@ -126,56 +245,130 @@ public class MainActivity extends AppCompatActivity {
                 RecognizerIntent.EXTRA_LANGUAGE,
                 "ja-JP");
 
-        try {
-            startActivityForResult(intent, 1);
-        } catch (Exception e) {
-            Toast.makeText(this, "音声認識を利用できません",
+        intent.putExtra(
+                RecognizerIntent.EXTRA_PARTIAL_RESULTS,
+                false);
+
+        isRecognizing = true;
+        speechRecognizer.startListening(intent);
+    }
+
+    // 音声認識を停止
+    private void stopVoiceRecognition() {
+
+        isListening = false;
+        isRecognizing = false;
+
+        handler.removeCallbacks(restartListening);
+
+        if (speechRecognizer != null) {
+            speechRecognizer.cancel();
+        }
+
+        voiceButton.setText("音声操作開始");
+    }
+
+    // 音声コマンドを判定
+    private void processVoiceCommand(String command) {
+
+        Toast.makeText(this,
+                "認識：" + command,
+                Toast.LENGTH_SHORT).show();
+
+        if (command.contains("次へ")
+                || command.contains("進んで")) {
+
+            nextStep();
+
+        } else if (command.contains("戻って")
+                || command.contains("戻る")
+                || command.contains("前へ")) {
+
+            backStep();
+
+        } else if (command.contains("もう一度")
+                || command.contains("読み上げて")
+                || command.contains("読んで")) {
+
+            readStep();
+
+        } else if (command.contains("ストップ")
+                || command.contains("停止")) {
+
+            if (tts != null) {
+                tts.stop();
+            }
+
+        } else if (command.contains("最初から")) {
+
+            currentStep = 0;
+            showStep();
+            readStep();
+
+        } else {
+            Toast.makeText(this,
+                    "コマンドを認識できませんでした",
                     Toast.LENGTH_SHORT).show();
         }
     }
 
-    @Override
-    protected void onActivityResult(int requestCode,
-                                    int resultCode,
-                                    Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
+    // 次の工程
+    private void nextStep() {
 
-        if (requestCode == 1 && resultCode == RESULT_OK
-                && data != null) {
-
-            ArrayList<String> results =
-                    data.getStringArrayListExtra(
-                            RecognizerIntent.EXTRA_RESULTS);
-
-            if (results != null && !results.isEmpty()) {
-                String command = results.get(0);
-
-                if (command.contains("次へ")
-                        || command.contains("進んで")) {
-                    nextButton.performClick();
-
-                } else if (command.contains("戻る")
-                        || command.contains("前へ")) {
-                    backButton.performClick();
-
-                } else if (command.contains("もう一度")
-                        || command.contains("読んで")) {
-                    readStep();
-
-                } else {
-                    Toast.makeText(this, command,
-                            Toast.LENGTH_SHORT).show();
-                }
-            }
+        if (currentStep < steps.length - 1) {
+            currentStep++;
+            showStep();
+            readStep();
+        } else {
+            Toast.makeText(this,
+                    "料理が完成しました！",
+                    Toast.LENGTH_SHORT).show();
         }
     }
 
-    @Override
-    protected void onDestroy() {
-        if (tts != null) {
-            tts.stop();
-            tts.shutdown();
+    // 前の工程
+    private void backStep() {
+
+        if (currentStep > 0) {
+            currentStep--;
+            showStep();
+            readStep();
         }
-        super.onDestroy();
     }
-}
+
+    // 工程表示
+    private void showStep() {
+
+        stepNumber.setText("STEP "
+                + (currentStep + 1)
+                + " / " + steps.length);
+
+        stepTitle.setText(steps[currentStep][0]);
+        stepDetail.setText(steps[currentStep][1]);
+    }
+
+    // 音声読み上げ（現在はAndroid TTS）
+    private void readStep() {
+
+        if (tts == null) return;
+
+        String text = steps[currentStep][0] + "。"
+                + steps[currentStep][1];
+
+        tts.speak(text,
+                TextToSpeech.QUEUE_FLUSH,
+                null,
+                "cooking");
+    }
+
+    @Override
+    public void onRequestPermissionsResult(
+            int requestCode,
+            String[] permissions,
+            int[] grantResults) {
+
+        super.onRequestPermissionsResult(
+                requestCode, permissions, grantResults);
+
+        if (requestCode == 100
+                && grant
